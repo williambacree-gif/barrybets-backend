@@ -376,6 +376,71 @@ app.get('/api/nudge', async (req, res) => {
     }
 });
 
+// ── The board, for the group thread ──────────────────────────
+// Same idea as the nudge: an iPhone Shortcut fetches this late every night
+// and texts whatever comes back to the group. Empty unless a primetime game
+// went final (and graded) in the last few hours, so a nightly run only
+// speaks up after Thursday, Sunday and Monday games.
+//
+// Its own read-only token, not the admin one — this one lives in a phone
+// Shortcut, and a leaked copy should be able to read standings and nothing
+// else.
+const shortTeam = name => String(name || '').split(' ').pop();
+
+async function boardText(hours) {
+    const s = await activeMnfSeason();
+    if (!s) return '';
+    const since = new Date(Date.now() - hours * 3600000).toISOString();
+    const { data: games } = await supabaseAdmin
+        .from('mnf_games')
+        .select('week_no, slot_name, away_team, home_team, away_score, home_score, updated_at')
+        .eq('season_id', s.id).eq('status', 'final').gt('updated_at', since)
+        .order('updated_at', { ascending: false });
+    if (!games || !games.length) return '';
+
+    const g = games[0];
+    const { data: ungraded } = await supabaseAdmin
+        .from('mnf_matchups').select('id')
+        .eq('season_id', s.id).eq('week_no', g.week_no).eq('slot_name', g.slot_name)
+        .eq('result', 'pending').not('picked_side', 'is', null).limit(1);
+    if (ungraded && ungraded.length) return '';
+
+    const { data: rows } = await supabaseAdmin
+        .from('mnf_standings').select('display_name, points, losses').eq('season_id', s.id);
+    if (!rows || !rows.length) return '';
+    rows.sort((a, b) =>
+        b.points - a.points || a.losses - b.losses || a.display_name.localeCompare(b.display_name));
+
+    return [
+        `Final (${SLOT_WORD[g.slot_name] || g.slot_name}): ${shortTeam(g.away_team)} ${g.away_score}, `
+            + `${shortTeam(g.home_team)} ${g.home_score}`,
+        '',
+        'Standings:',
+        ...rows.map(r => `${r.display_name} ${r.points}-${r.losses}`),
+        '',
+        'barrysbets.net',
+    ].join('\n');
+}
+
+app.get('/api/board', async (req, res) => {
+    const expected = process.env.BOARD_TOKEN;
+    if (!expected) return res.status(503).json({ error: 'BOARD_TOKEN not configured' });
+    if ((req.headers['x-board-token'] || req.query.token) !== expected) {
+        return res.status(403).json({ error: 'Forbidden' });
+    }
+    try {
+        const hours = Math.min(48, Math.max(1, Number(req.query.hours) || 6));
+        const text = await boardText(hours);
+        if (req.query.format === 'text') {
+            res.type('text/plain');
+            return res.send(text);   // empty = no game tonight; the Shortcut sends nothing
+        }
+        res.json({ ok: true, text, nothing_new: !text });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // ═══════════════════════════════════════════════════════════════
 // COLLEGE FOOTBALL SURVIVOR
 // ═══════════════════════════════════════════════════════════════
