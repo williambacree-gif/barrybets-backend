@@ -244,6 +244,59 @@ async function nflReminders(now) {
   return out.length ? out : null;
 }
 
+// ── the board after the whistle ──────────────────────────────
+// Once a primetime game is final AND its matchups are graded, everyone in
+// the pool gets the score and the standings. Waiting on the grade matters:
+// a push sent between "final" and "graded" would show last week's table.
+//
+// Only games that went final in the last RESULT_WINDOW count, so the first
+// deploy does not dig up every game of the season and send them all at once.
+// syncScores stops touching a game once it is final, so updated_at is when
+// it went final.
+const RESULT_WINDOW = 12 * HOUR;
+const shortTeam = name => String(name || '').split(' ').pop();
+
+async function nflResults(now = Date.now()) {
+  const { data: season } = await supabaseAdmin
+    .from('mnf_seasons').select('*').eq('status', 'active')
+    .order('year', { ascending: false }).limit(1).maybeSingle();
+  if (!season) return null;
+
+  const { data: games } = await supabaseAdmin
+    .from('mnf_games')
+    .select('id, week_no, slot_name, away_team, home_team, away_score, home_score, updated_at')
+    .eq('season_id', season.id).eq('status', 'final')
+    .gt('updated_at', new Date(now - RESULT_WINDOW).toISOString());
+  if (!games || !games.length) return null;
+
+  const out = [];
+  for (const g of games) {
+    const { data: ungraded } = await supabaseAdmin
+      .from('mnf_matchups').select('id')
+      .eq('season_id', season.id).eq('week_no', g.week_no).eq('slot_name', g.slot_name)
+      .eq('result', 'pending').not('picked_side', 'is', null).limit(1);
+    if (ungraded && ungraded.length) continue;   // not graded yet — next tick
+
+    const { data: rows } = await supabaseAdmin
+      .from('mnf_standings').select('display_name, user_id, points, losses')
+      .eq('season_id', season.id);
+    if (!rows || !rows.length) continue;
+
+    rows.sort((a, b) =>
+      b.points - a.points || a.losses - b.losses || a.display_name.localeCompare(b.display_name));
+    const board = rows.map(r => `${r.display_name} ${r.points}-${r.losses}`).join(' · ');
+
+    const payload = {
+      title: `Final: ${shortTeam(g.away_team)} ${g.away_score}, ${shortTeam(g.home_team)} ${g.home_score}`,
+      body: `Standings — ${board}`,
+      url: `${SITE_URL}/?p=nfl`, tag: `nfl-final-${g.id}`,
+    };
+
+    out.push(await sendOnce('nfl-final', g.id, rows.map(r => r.user_id), payload));
+  }
+  return out.length ? out : null;
+}
+
 // ── the 1788s rides along ────────────────────────────────────
 // Vercel's free cron fires once a day inside an hour-wide window, which
 // cannot do "three hours before kickoff". This box runs a real scheduler,
@@ -281,12 +334,13 @@ async function runReminders() {
   try {
     const a = await cfbReminders(now);
     const b = await nflReminders(now);
+    const r = await nflResults(now);
     const c = await nudge1788s();
-    return { cfb: a, nfl: b, s1788: c };
+    return { cfb: a, nfl: b, nflFinal: r, s1788: c };
   } catch (err) {
     console.error(`[Push] reminder run failed: ${err.message}`);
     return { error: err.message };
   }
 }
 
-module.exports = { publicKey, sendToUsers, sendOnce, runReminders, nudge1788s, dueNow, windowFor };
+module.exports = { publicKey, sendToUsers, sendOnce, runReminders, nflResults, nudge1788s, dueNow, windowFor };
