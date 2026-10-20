@@ -179,14 +179,19 @@ cron.schedule('*/5 20-23 * * 0,1,4', async () => {
         if (!s) return;
         const r = await MNFService.runWeeklyPipeline(s.id);
         if (r.graded.graded > 0 || r.assigned.assigned > 0) console.log('[MNF Cron]', JSON.stringify(r));
+        if (r.graded.graded > 0) await PushService.nflResults();
     } catch (err) { console.error('[MNF Cron] Primetime pipeline failed:', err.message); }
 }, ET);
 
 // The small hours after each of those nights, for a game that runs past
 // midnight ET. Friday, Monday and Tuesday are the mornings after.
 cron.schedule('*/5 0-2 * * 1,2,5', async () => {
-    try { const s = await activeMnfSeason(); if (s) await MNFService.runWeeklyPipeline(s.id); }
-    catch (err) { console.error('[MNF Cron] Late pipeline failed:', err.message); }
+    try {
+        const s = await activeMnfSeason();
+        if (!s) return;
+        const r = await MNFService.runWeeklyPipeline(s.id);
+        if (r.graded.graded > 0) await PushService.nflResults();
+    } catch (err) { console.error('[MNF Cron] Late pipeline failed:', err.message); }
 }, ET);
 
 // Safety net. The crons above cover the three primetime evenings and the
