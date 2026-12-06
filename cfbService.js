@@ -19,6 +19,36 @@ const axios = require('axios');
 const { supabaseAdmin } = require('./supabase');
 
 const ESPN_CFB = 'https://site.api.espn.com/apis/site/v2/sports/football/college-football/scoreboard';
+
+// ESPN's public feed is unauthenticated and now and then refuses a plain
+// server-side request outright. In week 13 of 2026 every score sync from
+// this box failed for three days and said nothing: the Thursday game sat
+// "scheduled" long after it ended. So: ask like a browser, try twice, fall
+// back to ESPN's second host, and shout in the logs when all of it fails.
+const ESPN_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+  'Accept': 'application/json, text/plain, */*',
+  'Accept-Language': 'en-US,en;q=0.9',
+};
+
+async function espnGet(url, timeout = 15000) {
+  const hosts = [url, url.replace('://site.api.espn.com/', '://site.web.api.espn.com/')];
+  let lastErr = null;
+  for (const u of hosts) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await axios.get(u, { timeout, headers: ESPN_HEADERS });
+        if (res.data && Array.isArray(res.data.events)) return res;
+        lastErr = new Error('ESPN answered without an events list');
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+  }
+  console.error('[ESPN] Every attempt failed:', url,
+    lastErr && lastErr.response ? `HTTP ${lastErr.response.status}` : '', lastErr && lastErr.message);
+  throw lastErr || new Error('ESPN unreachable');
+}
 const FBS_GROUP = 80;
 
 const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim();
@@ -60,7 +90,7 @@ class CFBService {
   static async fetchWeek(cfbWeek, year) {
     try {
       const url = `${ESPN_CFB}?dates=${year}&seasontype=2&week=${cfbWeek}&groups=${FBS_GROUP}&limit=300`;
-      const { data } = await axios.get(url, { timeout: 20000 });
+      const { data } = await espnGet(url, 20000);
       return data.events || [];
     } catch (err) {
       console.error(`[CFB] ESPN week ${cfbWeek} fetch failed:`, err.message);
