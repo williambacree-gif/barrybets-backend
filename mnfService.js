@@ -21,6 +21,36 @@ const ODDS_API_KEY = process.env.ODDS_API_KEY;
 
 // ── Helpers ──────────────────────────────────────────────────
 
+// ESPN's public feed is unauthenticated and now and then refuses a plain
+// server-side request outright. In week 13 of 2026 every score sync from
+// this box failed for three days and said nothing: the Thursday game sat
+// "scheduled" long after it ended. So: ask like a browser, try twice, fall
+// back to ESPN's second host, and shout in the logs when all of it fails.
+const ESPN_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+  'Accept': 'application/json, text/plain, */*',
+  'Accept-Language': 'en-US,en;q=0.9',
+};
+
+async function espnGet(url, timeout = 15000) {
+  const hosts = [url, url.replace('://site.api.espn.com/', '://site.web.api.espn.com/')];
+  let lastErr = null;
+  for (const u of hosts) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await axios.get(u, { timeout, headers: ESPN_HEADERS });
+        if (res.data && Array.isArray(res.data.events)) return res;
+        lastErr = new Error('ESPN answered without an events list');
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+  }
+  console.error('[ESPN] Every attempt failed:', url,
+    lastErr && lastErr.response ? `HTTP ${lastErr.response.status}` : '', lastErr && lastErr.message);
+  throw lastErr || new Error('ESPN unreachable');
+}
+
 // ESPN and The Odds API both use "Kansas City Chiefs" style names, so
 // matching is far simpler than the college side. Normalize defensively.
 function normTeam(name) {
@@ -81,7 +111,7 @@ class MNFService {
   static async fetchWeekGames(year, week) {
     try {
       const url = `${ESPN_NFL}?dates=${year}&seasontype=2&week=${week}`;
-      const { data } = await axios.get(url, { timeout: 15000 });
+      const { data } = await espnGet(url);
 
       const bySlot = {};
       for (const event of (data && data.events) || []) {
@@ -212,6 +242,165 @@ class MNFService {
   }
 
   // ─────────────────────────────────────────────────────────────
+  // FLEX SCHEDULING
+  // ─────────────────────────────────────────────────────────────
+
+  /**
+   * Check the stored primetime games against ESPN's live schedule and
+   * repair any round the NFL has since moved.
+   *
+   * The games were seeded once, in September. From week 5 on the league
+   * flexes Sunday night (and late in the year Monday and Thursday) with
+   * 6 to 12 days' notice. Week 12 of 2026 is what that looks like when
+   * nobody is checking: Patriots at Chargers was seeded as the Sunday
+   * night game, the league moved it to 4:05 and put Raiders at Browns in
+   * the night slot, and the board went on showing the old game. At 8:20
+   * the pipeline auto-assigned picks on a game that had ended hours
+   * earlier and graded them on the spot.
+   *
+   * A round is rewritten only while it is still safe to: the stored row
+   * is unplayed and the replacement has not kicked off. The frozen line
+   * is cleared with it — it was a number for a different game — and any
+   * picks on the round go back to open, because "home" and "away" no
+   * longer mean the teams the picker chose.
+   *
+   * An empty slate from ESPN is treated as "no answer", never as "no
+   * games": a feed hiccup must not be able to rewrite the schedule.
+   */
+  static async reconcileSchedule(seasonId, { horizonDays = 15 } = {}) {
+    const { data: season } = await supabaseAdmin
+      .from('mnf_seasons').select('id, year').eq('id', seasonId).maybeSingle();
+    if (!season) return { changed: 0, log: ['No such season'] };
+
+    const now = Date.now();
+    const horizon = now + horizonDays * 24 * 60 * 60 * 1000;
+
+    const { data: rows, error } = await supabaseAdmin
+      .from('mnf_games')
+      .select('id, week_no, slot_name, espn_event_id, home_team, away_team, kickoff_at, status, spread_frozen_at')
+      .eq('season_id', seasonId)
+      .eq('status', 'scheduled')
+      .in('slot_name', ['TNF', 'SNF', 'MNF']);
+    if (error) throw error;
+
+    // Unplayed rounds inside the window. The 12-hour look-back catches a
+    // row whose stored kickoff has passed but which was never started —
+    // the exact state week 12 was in.
+    const due = (rows || []).filter(g => {
+      const kick = new Date(g.kickoff_at).getTime();
+      return kick >= now - 12 * 60 * 60 * 1000 && kick <= horizon;
+    });
+    if (!due.length) return { changed: 0, log: [] };
+
+    let changed = 0;
+    let lostLine = false;
+    const log = [];
+    const weeks = [...new Set(due.map(g => g.week_no))].sort((a, b) => a - b);
+
+    for (const wk of weeks) {
+      const slate = await this.fetchWeekGames(season.year, wk);
+      if (!slate.length) { log.push(`Week ${wk}: ESPN gave no slate, left alone`); continue; }
+
+      for (const row of due.filter(g => g.week_no === wk)) {
+        const live = slate.find(g => g.slot_name === row.slot_name);
+        if (!live) { log.push(`Week ${wk} ${row.slot_name}: not on ESPN's slate, left alone`); continue; }
+
+        const sameGame = String(live.espn_event_id) === String(row.espn_event_id);
+        const sameTime = new Date(live.kickoff_at).getTime() === new Date(row.kickoff_at).getTime();
+        if (sameGame && sameTime) continue;
+
+        if (new Date(live.kickoff_at).getTime() <= now) {
+          log.push(`Week ${wk} ${row.slot_name}: ESPN now shows ${live.away_abbr}@${live.home_abbr} ` +
+            `but it has already kicked off — NEEDS A HUMAN`);
+          continue;
+        }
+
+        const patch = {
+          espn_event_id: live.espn_event_id,
+          home_team: live.home_team,
+          away_team: live.away_team,
+          home_abbr: live.home_abbr,
+          away_abbr: live.away_abbr,
+          kickoff_at: live.kickoff_at,
+          updated_at: new Date().toISOString(),
+        };
+
+        if (sameGame) {
+          // Same teams, new time. The line and the picks still stand.
+          await supabaseAdmin.from('mnf_games').update(patch).eq('id', row.id);
+          log.push(`Week ${wk} ${row.slot_name}: kickoff moved to ${live.kickoff_at}`);
+          changed++;
+          continue;
+        }
+
+        // A different game altogether.
+        Object.assign(patch, {
+          odds_event_id: null, favorite: null, spread_value: null,
+          spread_frozen_at: null, spread_source: null,
+          home_score: null, away_score: null,
+        });
+        await supabaseAdmin.from('mnf_games').update(patch).eq('id', row.id);
+
+        await supabaseAdmin.from('mnf_matchups')
+          .update({ picked_side: null, picked_at: null, auto_assigned: false })
+          .eq('season_id', seasonId).eq('week_no', wk).eq('slot_name', row.slot_name)
+          .eq('result', 'pending');
+
+        log.push(`Week ${wk} ${row.slot_name}: FLEXED — was ${row.away_team} at ${row.home_team}, ` +
+          `now ${live.away_team} at ${live.home_team}` +
+          (row.spread_frozen_at ? ' (line cleared, will refreeze)' : ''));
+        changed++;
+        if (row.spread_frozen_at) lostLine = true;
+
+        // Tell the players. Best effort: a failed push must never stop
+        // the schedule being corrected.
+        try {
+          const { sendOnce } = require('./pushService');
+          const { data: players } = await supabaseAdmin
+            .from('mnf_players').select('user_id').eq('season_id', seasonId);
+          const ids = (players || []).map(p => p.user_id).filter(Boolean);
+          if (ids.length) {
+            await sendOnce('nfl-flex', `${row.id}:${live.espn_event_id}`, ids, {
+              title: `Week ${wk} ${row.slot_name} has changed`,
+              body: `The NFL moved the game. It is now ${live.away_team} at ${live.home_team}. ` +
+                `Any pick on the old game has been cleared.`,
+              url: '/',
+            });
+          }
+        } catch (err) {
+          console.error('[MNF] Flex notice failed:', err.message);
+        }
+      }
+    }
+
+    if (changed) {
+      console.log(`[MNF] Schedule reconcile: ${changed} round(s) corrected`, JSON.stringify(log));
+    }
+    if (lostLine) {
+      // A round whose line was already frozen has just lost it, so this
+      // week's Wednesday freeze has been and gone. Refreeze now. A round
+      // that was not yet frozen simply waits for its own Wednesday.
+      try { await this.freezeSpreads(seasonId, { reconciled: true }); }
+      catch (err) { console.error('[MNF] Refreeze after reconcile failed:', err.message); }
+    }
+    return { changed, log };
+  }
+
+  // Reconcile at most once every 30 minutes, however often it is asked.
+  // The pipeline runs every five minutes on game nights and the schedule
+  // does not move that fast.
+  static async reconcileIfStale(seasonId) {
+    const last = MNFService._lastReconcile || 0;
+    if (Date.now() - last < 30 * 60 * 1000) return { changed: 0, skipped: true };
+    MNFService._lastReconcile = Date.now();
+    try { return await this.reconcileSchedule(seasonId); }
+    catch (err) {
+      console.error('[MNF] Schedule reconcile failed:', err.message);
+      return { changed: 0, error: err.message };
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────────
   // SPREADS — frozen Wednesday morning
   // ─────────────────────────────────────────────────────────────
 
@@ -280,7 +469,14 @@ class MNFService {
    * Runs Wednesday morning. Will not overwrite an already-frozen number —
    * that is the whole point of freezing it.
    */
-  static async freezeSpreads(seasonId, { force = false, week = null, windowDays = 7 } = {}) {
+  static async freezeSpreads(seasonId, { force = false, week = null, windowDays = 7, reconciled = false } = {}) {
+    // Never freeze a line for a game the NFL has since moved. Skipped when
+    // the call comes from the reconcile itself.
+    if (!reconciled) {
+      try { await this.reconcileSchedule(seasonId); }
+      catch (err) { console.error('[MNF] Reconcile before freeze failed:', err.message); }
+    }
+
     let q = supabaseAdmin
       .from('mnf_games')
       .select('id, week_no, slot_name, home_team, away_team, kickoff_at, spread_frozen_at')
@@ -410,12 +606,15 @@ class MNFService {
 
     for (const game of started) {
       try {
-        const { data } = await axios.get(
-          `${ESPN_NFL}?dates=${etDateString(game.kickoff_at)}`, { timeout: 15000 }
-        );
+        const { data } = await espnGet(`${ESPN_NFL}?dates=${etDateString(game.kickoff_at)}`);
 
         const event = (data.events || []).find(e => String(e.id) === String(game.espn_event_id));
-        if (!event) { log.push(`Week ${game.week_no}: event not on ESPN board`); continue; }
+        if (!event) {
+          console.error(`[MNF] Week ${game.week_no} ${game.away_team} at ${game.home_team}: ` +
+            `event ${game.espn_event_id} not on ESPN's board for ${etDateString(game.kickoff_at)}`);
+          log.push(`Week ${game.week_no}: event not on ESPN board`);
+          continue;
+        }
 
         const comp = event.competitions[0];
         const home = comp.competitors.find(c => c.homeAway === 'home');
@@ -432,6 +631,7 @@ class MNFService {
         log.push(`Week ${game.week_no}: ${away.score}-${home.score} ${complete ? '(final)' : '(live)'}`);
         updated++;
       } catch (err) {
+        console.error(`[MNF] Score sync failed for week ${game.week_no}:`, err.message);
         log.push(`Week ${game.week_no}: ${err.message}`);
       }
     }
@@ -523,10 +723,11 @@ class MNFService {
    * The whole Monday-night pipeline in one call.
    */
   static async runWeeklyPipeline(seasonId) {
+    const schedule = await this.reconcileIfStale(seasonId);
     const assigned = await this.autoAssignMissingPicks(seasonId);
     const scores = await this.syncScores(seasonId);
     const graded = await this.gradeSeason(seasonId);
-    return { assigned, scores, graded };
+    return { schedule, assigned, scores, graded };
   }
 }
 
